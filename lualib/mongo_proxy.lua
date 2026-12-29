@@ -45,7 +45,12 @@ function coll_mt:find(query, selector)
 end
 
 function coll_mt:safe_insert(doc)
-    return worker_call(self, "safe_insert", doc)
+    local ok, err = worker_call(self, "safe_insert", doc)
+    if not ok then
+        -- 插入失败必须抛错，不能静默吞掉（否则唯一索引冲突等会悄悄丢数据）
+        error(string.format("mongo safe_insert failed col=%s: %s", self.__collection, tostring(err)))
+    end
+    return true
 end
 
 function coll_mt:batch_insert(docs)
@@ -56,12 +61,20 @@ function coll_mt:safe_update(query, update, upsert)
     return worker_call(self, "safe_update", query, update, upsert)
 end
 
+function coll_mt:findAndModify(doc)
+    return worker_call(self, "find_and_modify", doc)
+end
+
 function coll_mt:batch_update(docs)
     return worker_call(self, "batch_update", docs)
 end
 
 function coll_mt:delete(query, single)
     return worker_call(self, "delete", query, single)
+end
+
+function coll_mt:safe_delete(query, single)
+    return worker_call(self, "safe_delete", query, single)
 end
 
 function coll_mt:aggregate(pipeline)
@@ -153,6 +166,7 @@ function mongo_proxy.create_proxy(conf)
     local mongo_conf   = conf.mongo_conf or {}
     local db_name      = conf.db_name
     local worker_count = conf.worker_count or 5
+    local connection_count = conf.connection_count or 1
     local collections  = conf.collections
 
     local workers = {}
@@ -164,7 +178,14 @@ function mongo_proxy.create_proxy(conf)
     for i = 1, worker_count do
         local worker = skynet.newservice("mongo_worker", db_name, i)
         table.insert(workers, worker)
-        skynet.call(worker, "lua", "start", mongo_conf)
+        local ok, err = skynet.call(worker, "lua", "start", {
+            mongo_conf = mongo_conf,
+            connection_count = connection_count,
+        })
+        if not ok then
+            error(string.format("mongo_worker start failed db=%s worker=%d: %s",
+                tostring(db_name), i, tostring(err)))
+        end
     end
 
     -- 自动建索引（只在第一个 worker 上执行，避免重复）
@@ -172,7 +193,11 @@ function mongo_proxy.create_proxy(conf)
         local first_worker = workers[1]
         for col_name, col_def in pairs(collections) do
             if col_def.indexes and #col_def.indexes > 0 then
-                skynet.call(first_worker, "lua", "create_indexes", col_name, col_def.indexes)
+                local ok, err = skynet.call(first_worker, "lua", "create_indexes", col_name, col_def.indexes)
+                if not ok then
+                    error(string.format("create_indexes failed db=%s col=%s: %s",
+                        tostring(db_name), tostring(col_name), tostring(err)))
+                end
             end
         end
     end
