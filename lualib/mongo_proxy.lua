@@ -193,10 +193,13 @@ function mongo_proxy.create_proxy(conf)
         local first_worker = workers[1]
         for col_name, col_def in pairs(collections) do
             if col_def.indexes and #col_def.indexes > 0 then
-                local ok, err = skynet.call(first_worker, "lua", "create_indexes", col_name, col_def.indexes)
+                -- 集合定义表可能用常量名做 key，真实集合名在 col_def.name；
+                -- 两者都没有时退回 key。
+                local actual_name = col_def.name or col_name
+                local ok, err = skynet.call(first_worker, "lua", "create_indexes", actual_name, col_def.indexes)
                 if not ok then
                     error(string.format("create_indexes failed db=%s col=%s: %s",
-                        tostring(db_name), tostring(col_name), tostring(err)))
+                        tostring(db_name), tostring(actual_name), tostring(err)))
                 end
             end
         end

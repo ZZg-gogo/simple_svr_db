@@ -28,6 +28,7 @@ local db_users = {}
 local user_locks = {}
 
 local db_proxy
+local collection_names = {}
 local CMD = {}
 
 -- 获取或缓存 uid 对应的 db_handle
@@ -229,6 +230,48 @@ local function flush_user_locked(uid, user)
     return save_dirty(uid, user)
 end
 
+-- 完整写回内存中的全部 collection；失败的集合保留 full 脏标记，后续 flush 会重试
+local function save_all(uid, user)
+    local entry = dirty[uid]
+    if not entry then
+        entry = {}
+        dirty[uid] = entry
+    end
+
+    local failed_err
+    local cols = {}
+    local seen = {}
+    for _, col_name in ipairs(collection_names) do
+        seen[col_name] = true
+        cols[#cols + 1] = col_name
+    end
+    for col_name, data in pairs(user) do
+        if not seen[col_name] and type(data) == "table" then
+            cols[#cols + 1] = col_name
+        end
+    end
+
+    for _, col_name in ipairs(cols) do
+        local data = user[col_name]
+        if type(data) == "table" then
+            local ok, err = save_col(uid, col_name, data)
+            if ok then
+                entry[col_name] = nil
+            else
+                failed_err = err or failed_err
+                mark_full(entry, col_name)
+                skynet.error(string.format("db save_all uid=%s col=%s err=%s",
+                    tostring(uid), tostring(col_name), tostring(err)))
+            end
+        end
+    end
+
+    if next(entry) == nil then
+        dirty[uid] = nil
+    end
+    return failed_err == nil, failed_err
+end
+
 -------------------------------------------------------
 -- 内部：定时落地所有脏数据
 -------------------------------------------------------
@@ -266,28 +309,48 @@ end
 
 function CMD.start(conf)
     assert(conf and conf.db_name, "db.start: conf.db_name is required")
-    conf.collections = collection_def
-    db_proxy = mongo_proxy.create_proxy(conf)
-    skynet.error(string.format("db service started, worker_count=%d connection_count=%d",
-        conf.worker_count or 5, conf.connection_count or 1))
+    if db_proxy then
+        return true
+    end
 
-    -- 每 5 秒落地一次脏数据
-    skynet.fork(function()
-        while true do
-            skynet.sleep(500)
-            local ok, err = pcall(flush)
-            if not ok then
-                skynet.error("db flush error:", tostring(err))
-            end
+    local collections = conf.collections or collection_def
+    conf.collections = collections
+    collection_names = {}
+    for key, def in pairs(collections) do
+        collection_names[#collection_names + 1] = def.name or key
+    end
+    table.sort(collection_names)
+
+    db_proxy = mongo_proxy.create_proxy(conf)
+    skynet.error(string.format("db service started, worker_count=%d connection_count=%d auto_flush=%s collections=%d",
+        conf.worker_count or 5, conf.connection_count or 1,
+        tostring(conf.auto_flush ~= false), #collection_names))
+
+    -- 默认每 5 秒落地一次脏数据；auto_flush=false 时由调用方显式 flush
+    if conf.auto_flush ~= false then
+        local interval = tonumber(conf.flush_interval) or 500
+        if interval < 1 then
+            interval = 500
         end
-    end)
+        skynet.fork(function()
+            while true do
+                skynet.sleep(interval)
+                local ok, err = pcall(flush)
+                if not ok then
+                    skynet.error("db flush error:" .. tostring(err))
+                end
+            end
+        end)
+    end
 
     -- 增量 GC 控制：避免长期运行时默认分代 GC 在跨 yield 对象上积压大堆。
-    gc_controller.start("db", {
-        full_abs_kb = 1024 * 1024,
-        full_ratio = 1.6,
-        logger = { I = gc_log, E = gc_log },
-    })
+    if conf.enable_gc ~= false then
+        gc_controller.start("db", {
+            full_abs_kb = 1024 * 1024,
+            full_ratio = 1.6,
+            logger = { I = gc_log, E = gc_log },
+        })
+    end
 
     return true
 end
@@ -311,30 +374,52 @@ end
 -------------------------------------------------------
 function CMD.load(uid, collections)
     return with_user_lock(uid, function()
-        if users[uid] then
-            skynet.error("db.load uid=" .. tostring(uid) .. " already loaded")
-            return users[uid]
+        local user = users[uid]
+        if not user then
+            user = {}
+            users[uid] = user
+            dirty[uid] = nil
         end
 
-        local user = {}
+        local names = collections
+        if type(names) ~= "table" or #names == 0 then
+            names = collection_names
+        end
+
         local tasks = {}
-        for _, col_name in ipairs(collections) do
-            tasks[#tasks + 1] = function()
-                local data = load_col(uid, col_name)
-                if data then
-                    user[col_name] = data
-                else
-                    skynet.error(string.format("db.load uid=%s col=%s not found", tostring(uid), tostring(col_name)))
+        for _, col_name in ipairs(names) do
+            if user[col_name] == nil then
+                tasks[#tasks + 1] = function()
+                    local data = load_col(uid, col_name)
+                    if data then
+                        user[col_name] = data
+                    else
+                        skynet.error(string.format("db.load uid=%s col=%s not found", tostring(uid), tostring(col_name)))
+                    end
                 end
             end
         end
-        parallel_load(tasks)
+        if #tasks > 0 then
+            parallel_load(tasks)
+        end
 
-        users[uid] = user
-        dirty[uid] = nil
-        skynet.error("db.load uid=" .. tostring(uid) .. " cols=" .. tostring(#collections))
+        skynet.error("db.load uid=" .. tostring(uid) .. " cols=" .. tostring(#tasks) .. " requested=" .. tostring(#names))
         return user
     end)
+end
+
+-- 读取当前内存正本（不触发 DB 查询）；未加载返回 nil
+function CMD.get(uid)
+    return users[uid]
+end
+
+function CMD.is_loaded(uid)
+    return users[uid] ~= nil
+end
+
+function CMD.has_dirty(uid)
+    local entry = dirty[uid]
+    return entry ~= nil and next(entry) ~= nil
 end
 
 -------------------------------------------------------
@@ -371,17 +456,33 @@ function CMD.flush(uid)
     end)
 end
 
+-- 全量落库（全部 collection）；返回 true 表示全部写入成功
+function CMD.flush_all(uid)
+    return with_user_lock(uid, function()
+        local user = users[uid]
+        if not user then
+            return false, "user not loaded"
+        end
+        return save_all(uid, user)
+    end)
+end
+
 -------------------------------------------------------
 -- CMD: agent 登出时立即落地并卸载
 -------------------------------------------------------
-function CMD.unload(uid)
+function CMD.unload(uid, full)
     return with_user_lock(uid, function()
         local user = users[uid]
         if not user then
             return true
         end
 
-        local ok, err = save_dirty(uid, user)
+        local ok, err
+        if full then
+            ok, err = save_all(uid, user)
+        else
+            ok, err = save_dirty(uid, user)
+        end
         if not ok then
             skynet.error(string.format("db.unload uid=%s save err=%s", tostring(uid), tostring(err)))
             return false, err
@@ -414,6 +515,10 @@ end
 -------------------------------------------------------
 function CMD.safe_insert(uid, col_name, doc)
     return db_proxy[uid][col_name]:safe_insert(doc)
+end
+
+function CMD.safe_delete(uid, col_name, query, single)
+    return db_proxy[uid][col_name]:safe_delete(query, single)
 end
 
 -------------------------------------------------------
